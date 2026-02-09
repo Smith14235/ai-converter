@@ -408,6 +408,25 @@
             display: inline;
         }
 
+        .preview-area .math-block-with-number {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .preview-area .math-block-with-number .math-content {
+            flex: 1 1 auto;
+            text-align: center;
+        }
+
+        .preview-area .math-block-with-number .eq-number {
+            flex: 0 0 auto;
+            color: #6b7280;
+            font-size: 11pt;
+            padding-left: 8pt;
+        }
+
         .btn {
             padding: 14px 28px;
             border: none;
@@ -707,7 +726,8 @@
         }
 
         .formula-list {
-            max-height: 400px;
+            max-height: 90vh;
+            min-height: 240px;
             overflow-y: auto;
         }
 
@@ -1009,9 +1029,13 @@
                     }
                 });
 
-                // Remove mstyle wrappers that KaTeX adds - these can confuse Word
-                // Keep the children but remove the mstyle wrapper itself
+                // Remove mstyle wrappers only when they are not carrying important layout info
+                // Word relies on displaystyle/scriptlevel for proper fence sizing
                 mathEl.querySelectorAll('mstyle').forEach(mstyle => {
+                    const hasImportantAttr = ['displaystyle', 'scriptlevel', 'mathsize'].some(a => mstyle.hasAttribute(a));
+                    const containsTable = mstyle.querySelector('mtable');
+                    if (hasImportantAttr || containsTable) return;
+
                     while (mstyle.firstChild) {
                         mstyle.parentNode.insertBefore(mstyle.firstChild, mstyle);
                     }
@@ -1035,7 +1059,8 @@
                         const parentTag = parent ? parent.tagName.toLowerCase() : '';
                         const preserveParents = ['msub', 'msup', 'msubsup', 'mfrac', 'mroot', 'munder', 'mover', 'munderover'];
 
-                        if (mrow.children.length === 1 && !preserveParents.includes(parentTag)) {
+                        const containsTable = mrow.querySelector('mtable');
+                        if (mrow.children.length === 1 && !preserveParents.includes(parentTag) && !containsTable) {
                             mrow.parentNode.insertBefore(mrow.firstChild, mrow);
                             mrow.remove();
                             changed = true;
@@ -1043,50 +1068,19 @@
                     });
                 }
 
-                // Fix for Word: Insert thin space (U+2009) after large operators to prevent empty placeholder issues
-                // Using <mrow><mo>&#x2009;</mo></mrow> as requested
-                const largeOperators = new Set(['∑', '∏', '∫', '∬', '∭', '∮', '∯', '∰', '⋃', '⋂', '⨄', '⨀', '⨂']);
+                // Normalize fence operators for Word (ensure stretchy braces)
+                normalizeFences(mathEl);
+                // Normalize cases layout for Word (improves fence stretching)
+                normalizeCasesForWord(mathEl);
+                // Normalize bracket sizes by converting ( ... ) mrow into mfenced
+                normalizeFencedRows(mathEl);
 
-                mathEl.querySelectorAll('mo').forEach(mo => {
-                    const text = mo.textContent.trim();
-                    if (largeOperators.has(text) || mo.getAttribute('largeop') === 'true') {
-                        let target = mo;
-                        const parent = mo.parentNode;
-                        const parentTag = parent ? parent.tagName.toLowerCase() : '';
-
-                        // If operator is the base of a script/limit element, treat the parent as the target
-                        if (['msubsup', 'msub', 'msup', 'munderover', 'munder', 'mover', 'mmultiscripts'].includes(parentTag)) {
-                            // Only if it is the first child (base)
-                            if (parent.firstElementChild === mo) {
-                                target = parent;
-                            }
-                        }
-
-                        // Check if there is a next element to separate from
-                        if (target.nextElementSibling) {
-                            const targetParent = target.parentNode;
-                            const targetParentTag = targetParent ? targetParent.tagName.toLowerCase() : '';
-
-                            // Create thin space using <mrow><mo>&#x2009;</mo></mrow> pattern
-                            const spaceRow = document.createElement('mrow');
-                            const spaceMo = document.createElement('mo');
-                            spaceMo.textContent = '\u2009'; // U+2009 Thin Space
-                            spaceRow.appendChild(spaceMo);
-
-                            // If parent requires fixed number of children, wrap in mrow
-                            const fixedChildrenTags = ['mfrac', 'mroot', 'msub', 'msup', 'msubsup', 'munder', 'mover', 'munderover', 'mmultiscripts'];
-
-                            if (fixedChildrenTags.includes(targetParentTag)) {
-                                const wrapperRow = document.createElement('mrow');
-                                targetParent.replaceChild(wrapperRow, target);
-                                wrapperRow.appendChild(target);
-                                wrapperRow.appendChild(spaceRow);
-                            } else {
-                                targetParent.insertBefore(spaceRow, target.nextElementSibling);
-                            }
-                        }
-                    }
-                });
+                // Fix for Word: Large operators (sum/int) can create an empty placeholder box.
+                // Strategy:
+                // - First large operator keeps a thin-space placeholder (safe and minimal).
+                // - Subsequent large operators: move the following content into the placeholder
+                //   to avoid visible extra spacing while still filling Word's box.
+                normalizeLargeOperatorsForWord(mathEl);
 
                 // Set proper namespace for Word compatibility
                 mathEl.setAttribute('xmlns', 'http://www.w3.org/1998/Math/MathML');
@@ -1105,6 +1099,300 @@
             // Simple formatting: just clean up whitespace, no complex indentation
             // This avoids issues with special characters being affected
             return mathml.trim();
+        }
+
+        function normalizeCasesForWord(mathEl) {
+            // 1) Unwrap outer layout tables (often used for equation numbering)
+            mathEl.querySelectorAll('mtable[width="100%"]').forEach(tbl => {
+                const mtr = tbl.firstElementChild;
+                if (!mtr || mtr.tagName.toLowerCase() !== 'mtr') return;
+                const mtds = Array.from(mtr.children).filter(n => n.tagName && n.tagName.toLowerCase() === 'mtd');
+                if (mtds.length < 2) return;
+
+                let target = null;
+                for (const mtd of mtds) {
+                    if (mtd.querySelector('mtable') && mtd.querySelector('mo')) {
+                        target = mtd;
+                        break;
+                    }
+                }
+                if (!target) return;
+
+                while (target.firstChild) {
+                    tbl.parentNode.insertBefore(target.firstChild, tbl);
+                }
+                tbl.remove();
+            });
+
+            // 2) Convert "{" + mtable into mfenced for better fence stretching in Word
+            mathEl.querySelectorAll('mo').forEach(mo => {
+                const text = mo.textContent.trim();
+                if (text !== '{') return;
+                const parent = mo.parentNode;
+                if (!parent) return;
+                const next = mo.nextElementSibling;
+                if (!next || next.tagName.toLowerCase() !== 'mtable') return;
+
+                const mf = document.createElement('mfenced');
+                mf.setAttribute('open', '{');
+                mf.setAttribute('close', '');
+                mf.appendChild(next);
+
+                parent.replaceChild(mf, mo);
+            });
+        }
+
+        function normalizeLargeOperatorsForWord(mathEl) {
+            const largeOperators = new Set([
+                '\u2211', // ∑
+                '\u220F', // ∏
+                '\u222B', // ∫
+                '\u222C', // ∬
+                '\u222D', // ∭
+                '\u222E', // ∮
+                '\u222F', // ∯
+                '\u2230', // ∰
+                '\u22C3', // ⋃
+                '\u22C2', // ⋂
+                '\u2A04', // ⨄
+                '\u2A00', // ⨀
+                '\u2A02'  // ⨂
+            ]);
+            const fixedChildrenTags = ['mfrac', 'mroot', 'msub', 'msup', 'msubsup', 'munder', 'mover', 'munderover', 'mmultiscripts'];
+
+            const targets = [];
+            mathEl.querySelectorAll('mo').forEach(mo => {
+                const text = mo.textContent.trim();
+                if (!largeOperators.has(text) && mo.getAttribute('largeop') !== 'true') return;
+
+                let target = mo;
+                const parent = mo.parentNode;
+                const parentTag = parent ? parent.tagName.toLowerCase() : '';
+                if (['msubsup', 'msub', 'msup', 'munderover', 'munder', 'mover', 'mmultiscripts'].includes(parentTag)) {
+                    if (parent.firstElementChild === mo) {
+                        target = parent;
+                    }
+                }
+                targets.push(target);
+            });
+
+            const seen = new Set();
+            const uniqueTargets = [];
+            targets.forEach(t => {
+                if (!seen.has(t)) {
+                    seen.add(t);
+                    uniqueTargets.push(t);
+                }
+            });
+
+            uniqueTargets.forEach((target, idx) => {
+                if (!target.nextElementSibling) return;
+                const isLast = idx === uniqueTargets.length - 1;
+                if (isLast) {
+                    if (containsComplexAfter(target)) {
+                        insertThinSpacePlaceholder(target, fixedChildrenTags);
+                    } else {
+                        moveOperandIntoPlaceholder(target, fixedChildrenTags);
+                    }
+                } else {
+                    insertThinSpacePlaceholder(target, fixedChildrenTags);
+                }
+            });
+        }
+
+        function insertThinSpacePlaceholder(target, fixedChildrenTags) {
+            if (isThinSpaceRow(target.nextElementSibling)) return;
+            const targetParent = target.parentNode;
+            const targetParentTag = targetParent ? targetParent.tagName.toLowerCase() : '';
+
+            const spaceRow = document.createElement('mrow');
+            const spaceMo = document.createElement('mo');
+            spaceMo.textContent = '\u2009'; // U+2009 Thin Space
+            spaceRow.appendChild(spaceMo);
+
+            if (fixedChildrenTags.includes(targetParentTag)) {
+                const wrapperRow = document.createElement('mrow');
+                targetParent.replaceChild(wrapperRow, target);
+                wrapperRow.appendChild(target);
+                wrapperRow.appendChild(spaceRow);
+            } else {
+                targetParent.insertBefore(spaceRow, target.nextElementSibling);
+            }
+        }
+
+        function moveOperandIntoPlaceholder(target, fixedChildrenTags) {
+            const targetParent = target.parentNode;
+            if (!targetParent) return;
+
+            let first = target.nextElementSibling;
+            if (!first) return;
+
+            let placeholder = null;
+            if (isThinSpaceRow(first)) {
+                placeholder = first;
+                first = first.nextElementSibling;
+            }
+            if (!first) return;
+
+            const nodesToMove = [];
+            let cursor = first;
+            while (cursor) {
+                if (isBoundaryFence(cursor)) break;
+                nodesToMove.push(cursor);
+                cursor = cursor.nextElementSibling;
+            }
+            if (nodesToMove.length === 0) return;
+
+            if (!placeholder) {
+                placeholder = document.createElement('mrow');
+                targetParent.insertBefore(placeholder, nodesToMove[0]);
+            } else {
+                while (placeholder.firstChild) {
+                    placeholder.removeChild(placeholder.firstChild);
+                }
+            }
+
+            nodesToMove.forEach(n => placeholder.appendChild(n));
+
+            const targetParentTag = targetParent.tagName ? targetParent.tagName.toLowerCase() : '';
+            if (fixedChildrenTags.includes(targetParentTag) && placeholder.parentNode !== targetParent) {
+                const wrapperRow = document.createElement('mrow');
+                targetParent.replaceChild(wrapperRow, target);
+                wrapperRow.appendChild(target);
+                wrapperRow.appendChild(placeholder);
+            }
+        }
+
+        function isThinSpaceRow(el) {
+            if (!el || el.tagName.toLowerCase() !== 'mrow') return false;
+            if (el.children.length !== 1) return false;
+            const child = el.firstElementChild;
+            return child && child.tagName.toLowerCase() === 'mo' && child.textContent === '\u2009';
+        }
+
+        function isBoundaryFence(el) {
+            if (!el || !el.tagName) return false;
+            const tag = el.tagName.toLowerCase();
+            if (tag !== 'mo') return false;
+            const text = el.textContent.trim();
+            if (!text) return false;
+            const isClose = text === ')' || text === ']' || text === '}';
+            if (!isClose) return false;
+            const fence = el.getAttribute('fence');
+            return fence === 'true';
+        }
+
+        function containsComplexAfter(target) {
+            if (!target || !target.parentNode) return false;
+            let cursor = target.nextElementSibling;
+            if (isThinSpaceRow(cursor)) {
+                cursor = cursor.nextElementSibling;
+            }
+            while (cursor) {
+                if (isBoundaryFence(cursor)) break;
+                if (hasComplexDescendant(cursor)) return true;
+                cursor = cursor.nextElementSibling;
+            }
+            return false;
+        }
+
+        function hasComplexDescendant(el) {
+            if (!el || !el.tagName) return false;
+            const complexTags = new Set(['mfrac', 'mroot', 'msqrt', 'mover', 'munder', 'munderover']);
+            const stack = [el];
+            while (stack.length) {
+                const node = stack.pop();
+                if (!node || !node.tagName) continue;
+                const tag = node.tagName.toLowerCase();
+                if (complexTags.has(tag)) return true;
+                for (let i = 0; i < node.children.length; i++) {
+                    stack.push(node.children[i]);
+                }
+            }
+            return false;
+        }
+
+        function normalizeFences(mathEl) {
+            const fenceChars = new Set(['{', '}', '(', ')', '[', ']', '|', '‖']);
+            mathEl.querySelectorAll('mo').forEach(mo => {
+                const t = mo.textContent.trim();
+                if (!fenceChars.has(t)) return;
+
+                mo.setAttribute('fence', 'true');
+                mo.setAttribute('stretchy', 'true');
+                mo.setAttribute('symmetric', 'true');
+                if (!mo.hasAttribute('minsize')) mo.setAttribute('minsize', '1.0');
+                if (!mo.hasAttribute('maxsize')) mo.setAttribute('maxsize', '2.2');
+            });
+        }
+
+        function normalizeFencedRows(mathEl) {
+            // Convert mrow: <mo fence ...>(</mo> ... <mo fence ...>)</mo> to mfenced
+            // This improves Word's bracket sizing for nested parentheses.
+            const candidates = Array.from(mathEl.querySelectorAll('mrow'));
+            candidates.forEach(mrow => {
+                if (!mrow.firstElementChild || !mrow.lastElementChild) return;
+                const open = mrow.firstElementChild;
+                const close = mrow.lastElementChild;
+                if (!isFenceMoLoose(open) || !isFenceMoLoose(close)) return;
+
+                const openChar = open.textContent.trim();
+                const closeChar = close.textContent.trim();
+                if (!openChar || !closeChar) return;
+                if (!isMatchingFence(openChar, closeChar)) return;
+
+                const mf = document.createElement('mfenced');
+                mf.setAttribute('open', openChar);
+                mf.setAttribute('close', closeChar);
+                // Avoid Word inserting separator placeholders between multiple children
+                // For absolute value bars (same open/close), keep separators as that char.
+                if (openChar === closeChar && openChar !== '(' && openChar !== '[' && openChar !== '{') {
+                    mf.setAttribute('separators', openChar);
+                } else {
+                    mf.setAttribute('separators', '');
+                }
+
+                // Wrap inner content in a single mrow to keep mfenced with one child
+                const inner = document.createElement('mrow');
+                let node = open.nextSibling;
+                while (node && node !== close) {
+                    const next = node.nextSibling;
+                    inner.appendChild(node);
+                    node = next;
+                }
+                mf.appendChild(inner);
+
+                mrow.replaceWith(mf);
+            });
+        }
+
+        function isFenceMo(node, isOpen) {
+            if (!node || node.tagName.toLowerCase() !== 'mo') return false;
+            const text = node.textContent.trim();
+            if (!text) return false;
+            const fence = node.getAttribute('fence');
+            if (fence !== 'true') return false;
+            if (isOpen) {
+                return text === '(' || text === '[' || text === '{' || text === '|' || text === '‖';
+            }
+            return text === ')' || text === ']' || text === '}' || text === '|' || text === '‖';
+        }
+
+        function isMatchingFence(open, close) {
+            return (open === '(' && close === ')') ||
+                (open === '[' && close === ']') ||
+                (open === '{' && close === '}') ||
+                (open === '|' && close === '|') ||
+                (open === '‖' && close === '‖') ||
+                (open === close);
+        }
+
+        function isFenceMoLoose(node) {
+            if (!node || node.tagName.toLowerCase() !== 'mo') return false;
+            const text = node.textContent.trim();
+            if (!text) return false;
+            const fence = node.getAttribute('fence');
+            return fence === 'true';
         }
 
         // Clean LaTeX: remove bold wrappers like \boldsymbol{}, \mathbf{}, \textbf{}
@@ -1148,6 +1436,22 @@
             }
 
             return cleaned;
+        }
+
+        function splitEquationNumber(latex, displayMode) {
+            if (!displayMode) return { latex, eqNumber: '' };
+            const tagMatch = latex.match(/\\tag\*?\s*\{([^}]*)\}\s*$/);
+            if (tagMatch) {
+                const raw = tagMatch[1].trim();
+                const eqNumber = raw.startsWith('(') ? raw : `(${raw})`;
+                const stripped = latex.slice(0, tagMatch.index).trimEnd();
+                return { latex: stripped, eqNumber };
+            }
+            const parenMatch = latex.match(/\s+\(\s*\d+(?:\s*-\s*\d+)?\s*\)\s*$/);
+            if (!parenMatch) return { latex, eqNumber: '' };
+            const eqNumber = parenMatch[0].trim();
+            const stripped = latex.slice(0, parenMatch.index).trimEnd();
+            return { latex: stripped, eqNumber };
         }
 
         // Render KaTeX for preview
@@ -1263,11 +1567,18 @@
 
             // Step 4: Replace formula placeholders with rendered KaTeX
             extractedFormulas.forEach((f, idx) => {
-                const rendered = renderKaTeX(f.latex, f.display);
                 if (f.display) {
-                    html = html.replace(`%%FORMULA_BLOCK_${idx}%%`,
-                        `<div class="math-block">${rendered}</div>`);
+                    const split = splitEquationNumber(f.latex, true);
+                    const rendered = renderKaTeX(split.latex, true);
+                    if (split.eqNumber) {
+                        html = html.replace(`%%FORMULA_BLOCK_${idx}%%`,
+                            `<div class="math-block math-block-with-number"><div class="math-content">${rendered}</div><span class="eq-number">${split.eqNumber}</span></div>`);
+                    } else {
+                        html = html.replace(`%%FORMULA_BLOCK_${idx}%%`,
+                            `<div class="math-block">${rendered}</div>`);
+                    }
                 } else {
+                    const rendered = renderKaTeX(f.latex, false);
                     html = html.replace(`%%FORMULA_INLINE_${idx}%%`,
                         `<span class="math-inline">${rendered}</span>`);
                 }
@@ -1462,7 +1773,16 @@
                 const item = document.createElement('div');
                 item.className = 'formula-item';
 
-                const previewHtml = renderKaTeX(f.latex, f.display);
+                let previewHtml = renderKaTeX(f.latex, f.display);
+                if (f.display) {
+                    const split = splitEquationNumber(f.latex, true);
+                    const rendered = renderKaTeX(split.latex, true);
+                    if (split.eqNumber) {
+                        previewHtml = `<div class="math-block math-block-with-number"><div class="math-content">${rendered}</div><span class="eq-number">${split.eqNumber}</span></div>`;
+                    } else {
+                        previewHtml = `<div class="math-block">${rendered}</div>`;
+                    }
+                }
 
                 item.innerHTML = `
                     <div class="formula-header">
